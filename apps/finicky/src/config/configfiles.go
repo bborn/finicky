@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"finicky/util"
 	"fmt"
 	"io"
@@ -15,6 +16,8 @@ import (
 	"github.com/fsnotify/fsnotify"
 	babel "github.com/jvatic/goja-babel"
 )
+
+var babelInitOnce sync.Once
 
 // ConfigFileWatcher handles watching configuration files for changes
 type ConfigFileWatcher struct {
@@ -142,15 +145,17 @@ func (cfw *ConfigFileWatcher) BundleConfig() (string, string, error) {
 	bundlePath := GetBundlePath(transformedPath)
 
 	result := api.Build(api.BuildOptions{
-		EntryPoints: []string{transformedPath},
-		Outfile:     bundlePath,
-		Bundle:      true,
-		Write:       true,
-		LogLevel:    api.LogLevelError,
-		Platform:    api.PlatformNeutral,
-		Target:      api.ES2015,
-		Format:      api.FormatIIFE,
-		GlobalName:  cfw.namespace,
+		EntryPoints:      []string{transformedPath},
+		Outfile:          bundlePath,
+		Bundle:           true,
+		Write:            true,
+		MinifyWhitespace: true,
+		MinifySyntax:     true,
+		LogLevel:         api.LogLevelError,
+		Platform:         api.PlatformNeutral,
+		Target:           api.ES2015,
+		Format:           api.FormatIIFE,
+		GlobalName:       cfw.namespace,
 		Loader: map[string]api.Loader{
 			".ts.symlink": api.LoaderTS,
 			".js.symlink": api.LoaderJS,
@@ -175,9 +180,6 @@ func (cfw *ConfigFileWatcher) BundleConfig() (string, string, error) {
 }
 
 func (cfw *ConfigFileWatcher) babelTransform(configPath string) (string, error) {
-	startTime := time.Now()
-	slog.Debug("Transforming config with babel")
-
 	// Check if we need to transform (only if it's a .js or .mjs file)
 	ext := filepath.Ext(configPath)
 	if ext != ".js" && ext != ".mjs" {
@@ -189,10 +191,31 @@ func (cfw *ConfigFileWatcher) babelTransform(configPath string) (string, error) 
 	if err != nil {
 		return "", fmt.Errorf("error reading config file: %w", err)
 	}
+
+	// Babel is only invoked for transform-named-capturing-groups-regex ("(?<name>...)").
+	// If no named capture group syntax appears in the file, skip the expensive
+	// goja-babel runtime completely and let esbuild bundle directly.
+	if !bytes.Contains(configBytes, []byte("(?<")) {
+		slog.Debug("Skipping babel transform (no named capture groups)", "path", configPath)
+		return configPath, nil
+	}
+
 	configString := string(configBytes)
 
-	babel.Init(1) // Setup transformers (can be any number > 0)
-	res, err := babel.Transform(strings.NewReader(configString), map[string]interface{}{
+	// Check transformed cache before initializing or running goja-babel.
+	transformedPath := GetTransformedPath(configString)
+	if _, err := os.Stat(transformedPath); err == nil {
+		slog.Debug("Using existing transformed file", "path", transformedPath)
+		return transformedPath, nil
+	}
+
+	startTime := time.Now()
+	slog.Debug("Transforming config with babel")
+
+	babelInitOnce.Do(func() {
+		babel.Init(1) // Setup transformers (can be any number > 0)
+	})
+	res, err := babel.Transform(bytes.NewReader(configBytes), map[string]interface{}{
 		"plugins": []string{
 			"transform-named-capturing-groups-regex",
 		},
@@ -206,19 +229,9 @@ func (cfw *ConfigFileWatcher) babelTransform(configPath string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	resString := string(resBytes)
-
-	// Get a deterministic path for the transformed file
-	transformedPath := GetTransformedPath(configString)
-
-	// Check if transformed file already exists
-	if _, err := os.Stat(transformedPath); err == nil {
-		slog.Debug("Using existing transformed file", "path", transformedPath)
-		return transformedPath, nil
-	}
 
 	// Write to the persistent location
-	err = os.WriteFile(transformedPath, []byte(resString), 0644)
+	err = os.WriteFile(transformedPath, resBytes, 0644)
 	if err != nil {
 		return "", fmt.Errorf("error writing to transform file: %w", err)
 	}
@@ -226,8 +239,8 @@ func (cfw *ConfigFileWatcher) babelTransform(configPath string) (string, error) 
 	slog.Debug("Saved babel output", "path", transformedPath)
 	slog.Debug("Babel transform complete", "duration", fmt.Sprintf("%.2fms", float64(time.Since(startTime).Microseconds())/1000))
 
-	// Clean up old transformed files
-	CleanupOldFiles("transform", transformedPath)
+	// Clean up old transformed files asynchronously
+	go CleanupOldFiles("transform", transformedPath)
 
 	return transformedPath, nil
 }
@@ -356,6 +369,11 @@ func (cfw *ConfigFileWatcher) handleConfigFileEvent(event fsnotify.Event) error 
 
 	if event.Has(fsnotify.Remove) {
 		slog.Debug("Configuration file removed", "path", event.Name)
+		cfw.debounceMu.Lock()
+		if cfw.debounceTimer != nil {
+			cfw.debounceTimer.Stop()
+		}
+		cfw.debounceMu.Unlock()
 		// Clear the cache when config is removed
 		cfw.cache.Clear()
 		select {

@@ -1,7 +1,9 @@
 package version
 
 import (
+	"bytes"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"log/slog"
@@ -10,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"finicky/util"
@@ -36,6 +39,12 @@ var (
 	commitHash = "dev"
 	buildDate  = "unknown"
 	apiHost    = ""
+
+	versionCacheMu      sync.RWMutex
+	cachedVersionPath   string
+	cachedVersionMtime  int64
+	cachedVersionSize   int64
+	cachedVersionString string
 )
 
 // GetBuildInfo returns the commit hash and build date
@@ -95,6 +104,59 @@ func setLastUpdateCheck(info UpdateCheckInfo) {
 	}
 }
 
+func parsePlistVersion(data []byte) (string, bool) {
+	dec := xml.NewDecoder(bytes.NewReader(data))
+	var inTopDict bool
+	depth := 0
+	var lastKey string
+	readingKey := false
+	readingString := false
+
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			if t.Name.Local == "dict" {
+				depth++
+				if depth == 1 {
+					inTopDict = true
+				}
+			} else if inTopDict && depth == 1 {
+				if t.Name.Local == "key" {
+					readingKey = true
+					lastKey = ""
+				} else if t.Name.Local == "string" && lastKey == "CFBundleVersion" {
+					readingString = true
+				}
+			}
+		case xml.CharData:
+			if readingKey {
+				lastKey += string(t)
+			} else if readingString {
+				return strings.TrimSpace(string(t)), true
+			}
+		case xml.EndElement:
+			if t.Name.Local == "key" {
+				readingKey = false
+			} else if t.Name.Local == "string" {
+				readingString = false
+				lastKey = ""
+			} else if t.Name.Local == "dict" {
+				if depth == 1 {
+					inTopDict = false
+				}
+				depth--
+			} else if inTopDict && depth == 1 {
+				lastKey = ""
+			}
+		}
+	}
+	return "", false
+}
+
 func GetCurrentVersion() string {
 	// Get the bundle path
 	bundlePath := os.Getenv("BUNDLE_PATH")
@@ -108,7 +170,32 @@ func GetCurrentVersion() string {
 		bundlePath = filepath.Join(filepath.Dir(execPath), "..", "Info.plist")
 	}
 
-	// Read and parse Info.plist
+	if st, err := os.Stat(bundlePath); err == nil {
+		mtime := st.ModTime().UnixNano()
+		size := st.Size()
+
+		versionCacheMu.RLock()
+		if cachedVersionString != "" && cachedVersionPath == bundlePath && cachedVersionMtime == mtime && cachedVersionSize == size {
+			v := cachedVersionString
+			versionCacheMu.RUnlock()
+			return v
+		}
+		versionCacheMu.RUnlock()
+
+		if data, err := os.ReadFile(bundlePath); err == nil {
+			if v, ok := parsePlistVersion(data); ok && v != "" {
+				versionCacheMu.Lock()
+				cachedVersionPath = bundlePath
+				cachedVersionMtime = mtime
+				cachedVersionSize = size
+				cachedVersionString = v
+				versionCacheMu.Unlock()
+				return v
+			}
+		}
+	}
+
+	// Fallback for binary plists or non-standard formats
 	cmd := exec.Command("defaults", "read", bundlePath, "CFBundleVersion")
 	output, err := cmd.Output()
 	if err != nil {

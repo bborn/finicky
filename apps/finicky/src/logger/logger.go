@@ -9,11 +9,15 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
-var memLog *bytes.Buffer
-var file *os.File
+var (
+	logMu  sync.Mutex
+	memLog *bytes.Buffer
+	file   *os.File
+)
 
 // windowWriter implements io.Writer to send logs to the window
 type windowWriter struct{}
@@ -57,13 +61,26 @@ func Setup() {
 
 // SetupFile configures file logging if enabled
 func SetupFile(shouldLog bool) error {
+	logMu.Lock()
+	defer logMu.Unlock()
+
+	if shouldLog && file != nil {
+		// File logger is already active; avoid creating duplicate log files on config reload.
+		return nil
+	}
+
 	slog.Debug("Setting up file logging", "shouldLog", shouldLog)
 	if shouldLog {
 		slog.Warn("Logging requests to disk. Logs may include sensitive information. Disable this by setting logRequests: false.")
 	}
 
 	if !shouldLog {
-		// FIXME: We should recreate the logger if the file logging options has been changed while the app is running
+		if file != nil {
+			_ = file.Close()
+			file = nil
+		}
+		memLog = nil
+		slog.SetDefault(slog.New(createHandler(io.MultiWriter(os.Stdout, &windowWriter{}))))
 		return nil
 	}
 
@@ -88,13 +105,16 @@ func SetupFile(shouldLog bool) error {
 
 	slog.Info("Log file created", "path", logFile)
 
-	// Write buffered logs to file
-	if _, err := file.Write(memLog.Bytes()); err != nil {
-		return fmt.Errorf("failed to write buffered logs: %v", err)
+	// Write buffered startup logs to file, then release memLog so it doesn't grow unbounded.
+	if memLog != nil && memLog.Len() > 0 {
+		if _, err := file.Write(memLog.Bytes()); err != nil {
+			return fmt.Errorf("failed to write buffered logs: %v", err)
+		}
 	}
+	memLog = nil
 
 	// Update writer to include file while preserving window writer
-	multiWriter := io.MultiWriter(file, memLog, os.Stdout, &windowWriter{})
+	multiWriter := io.MultiWriter(file, os.Stdout, &windowWriter{})
 
 	// Update the default logger
 	slog.SetDefault(slog.New(createHandler(multiWriter)))
