@@ -62,3 +62,12 @@ BENCH config.BundleConfig(cold)                    p50=  5.922ms p95=  7.992ms (
 BENCH app.ColdStart(cold-cache)                    p50= 35.148ms min= 31.356ms (was p50=639.876ms, -94.5%; iter-0 first-codesign AMFI=347.8ms)
 BENCH app.ColdStart(warm-cache)                    p50= 26.131ms p95= 35.572ms (was p50=34.460ms, -24.2%)
 ```
+
+### Step 3: Conditional `AXUIElement` with 50ms Timeout, WebKit Window Teardown on Close, App Nap Prevention
+- Files: `config/vm.go`, `main.h`, `main.m`, `main.go`, `window/window.m`
+- Eliminates main-thread `AXUIElement` IPC (`15–46ms` cold, up to `6s` timeout) when config does not reference `windowTitle`, tears down `WKWebView` on close so `SETFRONT` cannot wake suspended WebKit XPC processes (`50–168ms` stall in logs), and holds `NSActivityUserInitiatedAllowingIdleSystemSleep`.
+```
+BENCH app.ColdStart(cold-cache)                    p50= 30.025ms min= 29.759ms (was p50=639.876ms)
+BENCH app.ColdStart(warm-cache)                    p50= 24.387ms p95= 25.840ms (was p50=34.460ms, -29.2% vs baseline)
+BENCH AppleEvent->Chrome(SingletonSocket) [e2e]    p50=  1.645ms p95=  2.982ms
+```

@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"finicky/util"
 	"fmt"
 	"log/slog"
@@ -15,10 +16,11 @@ type VM struct {
 	// The VM is shared by the URL event loop, the REST API's handlers and the
 	// update checker, so every access must go through Run or a method that
 	// takes mu.
-	mu         sync.Mutex
-	runtime    *goja.Runtime
-	namespace  string
-	isJSConfig bool
+	mu              sync.Mutex
+	runtime         *goja.Runtime
+	namespace       string
+	isJSConfig      bool
+	usesWindowTitle bool
 }
 
 // ConfigOptions holds the values of all runtime config options.
@@ -63,13 +65,22 @@ func NewFromScript(apiContent []byte, namespace string, script string) (*VM, err
 
 func newFromContent(apiContent []byte, namespace string, content []byte) (*VM, error) {
 	vm := &VM{
-		runtime:   goja.New(),
-		namespace: namespace,
+		runtime:         goja.New(),
+		namespace:       namespace,
+		usesWindowTitle: bytes.Contains(content, []byte("windowTitle")),
 	}
 	if err := vm.setup(apiContent, content); err != nil {
 		return nil, err
 	}
 	return vm, nil
+}
+
+// UsesWindowTitle reports whether the loaded config references opener.windowTitle.
+func (vm *VM) UsesWindowTitle() bool {
+	if vm == nil {
+		return false
+	}
+	return vm.usesWindowTitle
 }
 
 func (vm *VM) setup(apiContent []byte, content []byte) error {

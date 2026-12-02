@@ -93,6 +93,7 @@ func setVM(v *config.VM) {
 	stateMu.Lock()
 	vm = v
 	stateMu.Unlock()
+	C.SetNeedsWindowTitle(C.bool(v != nil && v.UsesWindowTitle()))
 }
 
 func getUpdateInfo() UpdateInfo {
@@ -389,6 +390,7 @@ func main() {
 				updateChan = time.After(oneDay)
 
 			case <-windowClosed:
+				showingWindow = false
 				if !getShouldKeepRunning() {
 					slog.Info("Exiting due to window closed")
 					tearDown()
