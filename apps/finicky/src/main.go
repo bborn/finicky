@@ -60,7 +60,7 @@ type configPayload struct {
 	Options     config.ConfigOptions `json:"options"`
 }
 
-var urlListener chan URLInfo = make(chan URLInfo)
+var urlListener chan URLInfo = make(chan URLInfo, 64)
 var windowClosed chan struct{} = make(chan struct{})
 var vm *config.VM
 
@@ -157,6 +157,12 @@ var vmBuildMu sync.Mutex
 func setShouldKeepRunning(v bool) {
 	stateMu.Lock()
 	shouldKeepRunning = v
+	stateMu.Unlock()
+}
+
+func setLastError(err error) {
+	stateMu.Lock()
+	lastError = err
 	stateMu.Unlock()
 }
 
@@ -329,7 +335,7 @@ func main() {
 				if err != nil {
 					handleRuntimeError(err)
 				} else {
-					lastError = nil
+					setLastError(nil)
 				}
 				if launchErr := browser.LaunchBrowser(*config, dryRun, urlInfo.OpenInBackground); launchErr != nil {
 					slog.Error("Failed to start browser", "error", launchErr)
@@ -344,28 +350,32 @@ func main() {
 				}
 
 			case <-configChange:
-				startTime := time.Now()
-				slog.Debug("Config has changed")
-				vmBuildMu.Lock()
-				newVM, setupErr := setupVM(cfw, namespace)
-				if setupErr != nil {
-					// Keep the last good VM running rather than publishing
-					// the failed reload's nil result, so URL handling still
-					// uses the previous config while the error is surfaced.
-					handleRuntimeError(setupErr)
-				} else {
-					setVM(newVM)
-					lastError = nil
-					C.SetStatusItemError(false)
-					keepRunning := true
-					if newVM != nil {
-						keepRunning = newVM.GetAllConfigOptions().KeepRunning
+				// Rebuild VM asynchronously so active URL routing keeps using the
+				// current VM without stalling during reload.
+				go func() {
+					startTime := time.Now()
+					slog.Debug("Config has changed")
+					vmBuildMu.Lock()
+					newVM, setupErr := setupVM(cfw, namespace)
+					if setupErr != nil {
+						// Keep the last good VM running rather than publishing
+						// the failed reload's nil result, so URL handling still
+						// uses the previous config while the error is surfaced.
+						handleRuntimeError(setupErr)
+					} else {
+						setVM(newVM)
+						setLastError(nil)
+						C.SetStatusItemError(false)
+						keepRunning := true
+						if newVM != nil {
+							keepRunning = newVM.GetAllConfigOptions().KeepRunning
+						}
+						setShouldKeepRunning(keepRunning)
+						go checkForUpdates()
 					}
-					setShouldKeepRunning(keepRunning)
-					go checkForUpdates()
-				}
-				vmBuildMu.Unlock()
-				slog.Debug("VM refresh complete", "duration", fmt.Sprintf("%.2fms", float64(time.Since(startTime).Microseconds())/1000))
+					vmBuildMu.Unlock()
+					slog.Debug("VM refresh complete", "duration", fmt.Sprintf("%.2fms", float64(time.Since(startTime).Microseconds())/1000))
+				}()
 
 			case shouldShowWindow := <-queueWindowOpen:
 				if !showingWindow && shouldShowWindow {
@@ -402,7 +412,7 @@ func main() {
 
 func handleRuntimeError(err error) {
 	slog.Error("Failed evaluating url", "error", err)
-	lastError = err
+	setLastError(err)
 	C.SetStatusItemError(true)
 }
 
@@ -443,7 +453,7 @@ func HandleURL(url *C.char, name *C.char, bundleId *C.char, path *C.char, window
 
 func handleFatalError(errorMessage string) {
 	slog.Error("Fatal error", "msg", errorMessage)
-	lastError = fmt.Errorf("%s", errorMessage)
+	setLastError(fmt.Errorf("%s", errorMessage))
 	C.SetStatusItemError(true)
 }
 

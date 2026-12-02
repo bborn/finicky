@@ -53,3 +53,12 @@ BENCH browser.resolveBrowserProfileArgs        n=200 min=  0.001ms p50=  0.002ms
 BENCH AppleEvent->Chrome(SingletonSocket) [e2e] n=40  min=  1.063ms p50=  1.392ms p95=  2.678ms p99=  4.149ms max=  4.149ms mean=  1.475ms  (was open -n ~50-807ms)
 BENCH AppleEvent->open(DummyBrowser) [full-e2e] n=40  min= 25.867ms p50= 34.460ms p95= 61.218ms p99= 64.484ms max= 64.484ms mean= 36.995ms  (was p50=100.452ms, p95=139.585ms, -65.7% p50, -56.1% p95)
 ```
+
+### Step 2: Skip Unneeded `goja-babel`, Cache `GetCurrentVersion`, Non-Blocking Reload, Buffered `urlListener`
+- Files: `version/version.go`, `config/configfiles.go`, `logger/logger.go`, `main.go`
+```
+BENCH version.GetCurrentVersion (n=20):            p50=  0.000ms p95=  0.334ms (was p50=5.157ms, p95=24.090ms)
+BENCH config.BundleConfig(cold)                    p50=  5.922ms p95=  7.992ms (was p50=382.387ms, p95=576.867ms, -98.5%)
+BENCH app.ColdStart(cold-cache)                    p50= 35.148ms min= 31.356ms (was p50=639.876ms, -94.5%; iter-0 first-codesign AMFI=347.8ms)
+BENCH app.ColdStart(warm-cache)                    p50= 26.131ms p95= 35.572ms (was p50=34.460ms, -24.2%)
+```
