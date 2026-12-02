@@ -96,9 +96,19 @@ else
     mv apps/finicky/build/Finicky-arm64.app apps/finicky/build/${APP_NAME}
     copy_assets ${APP_NAME}
 
-    # Replace existing app
-    rm -rf /Applications/Finicky.app
-    cp -r apps/finicky/build/Finicky.app /Applications/
+    # Replace existing app unless NO_INSTALL=1
+    if [ "${NO_INSTALL:-0}" != "1" ]; then
+        rm -rf /Applications/Finicky.app
+        cp -r apps/finicky/build/Finicky.app /Applications/
+    fi
+fi
+
+if [ -d "apps/finicky/build/Finicky.app" ]; then
+    codesign --force --deep --sign - apps/finicky/build/Finicky.app
+    mkdir -p build
+    rm -rf build/Finicky.app
+    cp -R apps/finicky/build/Finicky.app build/Finicky.app
+    codesign --force --deep --sign - build/Finicky.app
 fi
 
 echo "Build complete ✨"

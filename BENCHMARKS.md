@@ -84,3 +84,34 @@ BENCH app.ColdStart(warm-cache)                    p50= 22.634ms p95= 23.531ms (
 BENCH AppleEvent->Resolve(dry-run) [full-e2e]      p50=  0.611ms p95=  1.224ms p99=  1.489ms (was p50=1.442ms, p95=3.605ms)
 BENCH AppleEvent->Chrome(SingletonSocket) [e2e]    p50=  0.829ms p95=  1.907ms max=  2.006ms (vs baseline open -n: ~50-807ms)
 ```
+
+### Optional User Config Benchmark (`~/.config/finicky-rules/genrules.py`: O(1) `BY_HOST` Map vs Linear Scan)
+Tested on a temporary copy of Bruno's 34 KB `~/.finicky.js` (282 rules) in Goja:
+```
+Linear RULES scan (current ~/.finicky.js):
+  ResolveURL/worst-default(gmail)  p50=  0.324ms p95=  0.768ms
+  ResolveURL/ALL-MIXED             p50=  0.271ms p95=  0.614ms p99=  0.985ms
+
+Index-preserving O(1) BY_HOST map:
+  ResolveURL/worst-default(gmail)  p50=  0.150ms p95=  0.416ms (-53.7%)
+  ResolveURL/ALL-MIXED             p50=  0.153ms p95=  0.348ms p99=  0.621ms (-43.5% p50, -37.0% p99)
+```
+
+### Summary Progression (Baseline -> Final)
+| Metric | Baseline | Final | Improvement |
+|---|---:|---:|---:|
+| `version.GetCurrentVersion` p50 / p95 | 5.16ms / 24.09ms | 0.00ms / 0.31ms | >98% faster |
+| `config.BundleConfig(cold)` p50 / p95 | 382.39ms / 576.87ms | 5.22ms / 8.65ms | **73.2x** faster p50 |
+| `config.VM.New+State+Opts` p50 | 12.89ms | 4.52ms | **2.8x** faster |
+| `app.ColdStart(cold-cache)` p50 | 639.88ms | 27.50ms | **23.3x** faster |
+| `app.ColdStart(warm-cache)` p50 / p95 | 34.46ms / 35.86ms | 22.63ms / 23.53ms | **-34.3%** |
+| `resolver.ResolveURL` p50 / p99 | 0.83ms / 2.05ms | 0.27ms / 0.99ms | **3.1x** faster p50 |
+| `browser.resolveBrowserProfileArgs` p50 | 0.162ms | 0.002ms | **81x** faster |
+| `AppleEvent -> DummyBrowser` (`NSWorkspace` fallback vs `open`) p50 / p95 | 100.45ms / 139.59ms | 40.77ms / 65.28ms | **2.5x** faster |
+| `AppleEvent -> Chrome(SingletonSocket)` e2e p50 / p95 | ~50–807ms (`open -n` + 300ms Chrome spawn) | **0.83ms / 1.91ms** | **~60x–900x** faster |
+| Real Chrome v158 `SingletonSocket` ACK (`--no-startup-window`) | — | **0.54ms** | Tab opened & ACKed |
+
+### End-to-End Parity & Build Verification
+- Universal binary built (`x86_64 arm64`) at `build/Finicky.app`, ad-hoc signed and verified (`codesign --verify --deep --strict`).
+- All 79 `config-api` Vitest tests passed; all 8 Go test packages passed (including `-race`).
+- `scripts/verify_parity.py`: 6/6 URLs from Bruno's logs (`Personal`, `InfluenceKit`, `OfferLab`, `default`) verified end-to-end with `VerifyOpener`, `ROUTE {...}` JSON log lines, and exact `SingletonSocket` payloads (`--profile-directory=Profile 2/3/4`).
