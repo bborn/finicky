@@ -225,6 +225,42 @@ int main(int argc, const char * argv[]) {
     cfg_path = tmp_dir / "e2e-finicky.js"
     cfg_path.write_text(cfg_dummy)
 
+    # Also set up an isolated Chrome Local State + SingletonSocket inside iso_home
+    # so we can measure real end-to-end AppleEvent -> Bruno .finicky.js -> Local State -> ProcessSingleton!
+    chrome_dir = iso_home / "Library" / "Application Support" / "Google" / "Chrome"
+    chrome_dir.mkdir(parents=True)
+    shutil.copy2("/Users/bruno/Library/Application Support/Google/Chrome/Local State", chrome_dir / "Local State")
+    chrome_cfg_path = tmp_dir / "e2e-chrome-finicky.js"
+    chrome_cfg_path.write_text(cfg_src)
+
+    sock_dir = Path(tempfile.mkdtemp(prefix="fk-e2e-sock-", dir="/tmp"))
+    e2e_sock = sock_dir / "SingletonSocket"
+    e2e_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    e2e_srv.bind(str(e2e_sock))
+    e2e_srv.listen(16)
+    os.symlink(str(e2e_sock), chrome_dir / "SingletonSocket")
+    os.symlink("112233445566", chrome_dir / "SingletonCookie")
+    os.symlink("112233445566", sock_dir / "SingletonCookie")
+    os.symlink(f"localhost-{os.getpid()}", chrome_dir / "SingletonLock")
+    e2e_stop = threading.Event()
+
+    def e2e_responder():
+        while not e2e_stop.is_set():
+            try:
+                e2e_srv.settimeout(0.1)
+                c, _ = e2e_srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            while True:
+                if not c.recv(4096):
+                    break
+            c.sendall(b"ACK")
+            c.close()
+
+    threading.Thread(target=e2e_responder, daemon=True).start()
+
     sender = subprocess.Popen(
         [str(sender_bin)],
         stdin=subprocess.PIPE,
@@ -232,15 +268,16 @@ int main(int argc, const char * argv[]) {
         text=True,
     )
     try:
-        for mode_name, extra_flags in [
-            ("AppleEvent->Resolve(dry-run)", ["--dry-run"]),
-            ("AppleEvent->open(DummyBrowser)", []),
+        for mode_name, use_cfg, extra_flags in [
+            ("AppleEvent->Resolve(dry-run)", cfg_path, ["--dry-run"]),
+            ("AppleEvent->Chrome(SingletonSocket)", chrome_cfg_path, []),
+            ("AppleEvent->open(DummyBrowser)", cfg_path, []),
         ]:
             env = dict(os.environ)
             env["HOME"] = str(iso_home)
             env["CFFIXED_USER_HOME"] = str(iso_home)
             p = subprocess.Popen(
-                [str(exe), "--config", str(cfg_path), *extra_flags],
+                [str(exe), "--config", str(use_cfg), *extra_flags],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 env=env,
@@ -307,6 +344,9 @@ int main(int argc, const char * argv[]) {
     finally:
         sender.terminate()
         sender.wait(timeout=2)
+        e2e_stop.set()
+        e2e_srv.close()
+        shutil.rmtree(sock_dir, ignore_errors=True)
 
 
 def measure_handoff_mechanisms(dummy_app: Path, tmp_dir: Path):

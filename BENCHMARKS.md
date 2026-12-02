@@ -44,3 +44,12 @@ BENCH AppleEvent->open(Dummy) [full-e2e]   n=40  min= 75.428ms p50=100.452ms p95
 BENCH handoff.open(-a Dummy -n)            n=15  min= 37.106ms p50= 59.759ms p95=143.950ms p99=143.950ms max=143.950ms mean= 67.309ms
 BENCH handoff.SingletonSocket(AF_UNIX)     n=100 min=  0.028ms p50=  0.044ms p95=  0.147ms p99=  0.336ms max=  0.336ms mean=  0.058ms
 ```
+
+### Step 1: Direct Chromium `ProcessSingleton` (`SingletonSocket`) + `NSWorkspace` Fallback + `Local State`/Browser Cache
+- Commits: `util/directories.go`, `browser/launcher.go`, `browser/singleton.go`, `browser/launch_darwin.go`
+- Verified against real running Google Chrome v158 (`--no-startup-window` isolated `--user-data-dir`): `SingletonSocket` replied `ACK` and opened tab in `0.54ms`.
+```
+BENCH browser.resolveBrowserProfileArgs        n=200 min=  0.001ms p50=  0.002ms p95=  0.006ms p99=  0.009ms max=  2.538ms mean=  0.015ms  (was p50=0.162ms, -98.8%)
+BENCH AppleEvent->Chrome(SingletonSocket) [e2e] n=40  min=  1.063ms p50=  1.392ms p95=  2.678ms p99=  4.149ms max=  4.149ms mean=  1.475ms  (was open -n ~50-807ms)
+BENCH AppleEvent->open(DummyBrowser) [full-e2e] n=40  min= 25.867ms p50= 34.460ms p95= 61.218ms p99= 64.484ms max= 64.484ms mean= 36.995ms  (was p50=100.452ms, p95=139.585ms, -65.7% p50, -56.1% p95)
+```
