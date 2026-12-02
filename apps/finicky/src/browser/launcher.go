@@ -9,8 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"slices"
+	"strings"
+	"sync"
 
 	"al.essio.dev/pkg/shellescape"
 	"finicky/util"
@@ -18,6 +19,22 @@ import (
 
 //go:embed browsers.json
 var browsersJsonData []byte
+
+var (
+	browsersOnce     sync.Once
+	browsersCache    []browserInfo
+	browsersByIdent  map[string]*browserInfo
+	localStateMu     sync.RWMutex
+	localStateCache  = make(map[string]cachedLocalState)
+)
+
+type cachedLocalState struct {
+	modTimeNano int64
+	size        int64
+	nameToPath  map[string]string
+	pathToName  map[string]string
+	sortedNames []string
+}
 
 type BrowserResult struct {
 	Browser BrowserConfig `json:"browser"`
@@ -40,6 +57,38 @@ type browserInfo struct {
 	Type              string `json:"type"`
 }
 
+func loadBrowsers() {
+	browsersOnce.Do(func() {
+		var list []browserInfo
+		if err := json.Unmarshal(browsersJsonData, &list); err != nil {
+			slog.Info("Error parsing browsers.json", "error", err)
+			browsersByIdent = map[string]*browserInfo{}
+			return
+		}
+		browsersCache = list
+		m := make(map[string]*browserInfo, len(list)*2)
+		for i := range browsersCache {
+			b := &browsersCache[i]
+			if b.ID != "" {
+				m[b.ID] = b
+			}
+			if b.AppName != "" {
+				m[b.AppName] = b
+			}
+		}
+		browsersByIdent = m
+	})
+}
+
+func lookupBrowser(identifier string) *browserInfo {
+	loadBrowsers()
+	return browsersByIdent[identifier]
+}
+
+func getCachedHomeDir() (string, error) {
+	return util.UserHomeDir()
+}
+
 func LaunchBrowser(config BrowserConfig, dryRun bool, openInBackgroundByDefault bool) error {
 	if config.AppType == "none" {
 		slog.Info("AppType is 'none', not launching any browser")
@@ -48,65 +97,41 @@ func LaunchBrowser(config BrowserConfig, dryRun bool, openInBackgroundByDefault 
 
 	slog.Info("Starting browser", "name", config.Name, "url", config.URL)
 
-	var openArgs []string
-
-	if config.AppType == "bundleId" {
-		openArgs = []string{"-b", config.Name}
-	} else {
-		openArgs = []string{"-a", config.Name}
-	}
-
 	var openInBackground bool = openInBackgroundByDefault
-
 	if config.OpenInBackground != nil {
 		openInBackground = *config.OpenInBackground
 	}
 
-	if openInBackground {
-		openArgs = append(openArgs, "-g")
-	}
-
-	// Handle profile and custom args
-	profileArgs, ok := resolveBrowserProfileArgs(config.Name, config.Profile)
+	// Handle browser lookup and profile args
+	matchedBrowser, profileArgs, ok := resolveBrowserProfileDetails(config.Name, config.Profile)
 	hasCustomArgs := len(config.Args) > 0
 
-	// Add -n flag if profile is used (required for profile switching)
-	if ok {
-		openArgs = append(openArgs, "-n")
-	}
-
-	// Add --args if we have profile args or custom args
-	if ok || hasCustomArgs {
-		if ! slices.Contains(config.Args, "--args") {
-			openArgs = append(openArgs, "--args")
-		}
-		// Add profile arguments first if present
-		if ok {
-			openArgs = append(openArgs, profileArgs...)
-		}
-
-		// Add custom args or URL
-		if hasCustomArgs {
-			openArgs = append(openArgs, config.Args...)
-		} else {
-			openArgs = append(openArgs, config.URL)
-		}
-	} else {
-		// No special args, just add the URL
-		openArgs = append(openArgs, config.URL)
-	}
-
-	cmd := exec.Command("open", openArgs...)
-
-	// Pretty print the command with proper escaping
-	prettyCmd := formatCommand(cmd.Path, cmd.Args)
-
 	if dryRun {
-		slog.Debug("Would run command (dry run)", "command", prettyCmd)
+		openArgs := buildOpenArgs(config, openInBackground, profileArgs, ok, hasCustomArgs)
+		cmd := exec.Command("open", openArgs...)
+		slog.Debug("Would run command (dry run)", "command", formatCommand(cmd.Path, cmd.Args))
 		return nil
-	} else {
-		slog.Debug("Run command", "command", prettyCmd)
 	}
+
+	// Fast path: if target is a running Chromium browser, send directly over its
+	// ProcessSingleton AF_UNIX socket (<1ms) instead of `open -n` spawning a second
+	// Chrome process.
+	if tryLaunchChromiumSingleton(config, matchedBrowser, profileArgs, openInBackground) {
+		return nil
+	}
+
+	// Second fast path: launch/open in-process via NSWorkspace without spawning /usr/bin/open.
+	if handled, err := launchViaNSWorkspace(config, matchedBrowser, profileArgs, ok, openInBackground); handled {
+		if err != nil {
+			return fmt.Errorf("command failed: %v", err)
+		}
+		return nil
+	}
+
+	// Fallback to /usr/bin/open
+	openArgs := buildOpenArgs(config, openInBackground, profileArgs, ok, hasCustomArgs)
+	cmd := exec.Command("open", openArgs...)
+	slog.Debug("Run command", "command", formatCommand(cmd.Path, cmd.Args))
 
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
@@ -147,24 +172,51 @@ func LaunchBrowser(config BrowserConfig, dryRun bool, openInBackgroundByDefault 
 	return nil
 }
 
-func resolveBrowserProfileArgs(identifier string, profile string) ([]string, bool) {
-	var browsersJson []browserInfo
-	if err := json.Unmarshal(browsersJsonData, &browsersJson); err != nil {
-		slog.Info("Error parsing browsers.json", "error", err)
-		return nil, false
+func buildOpenArgs(config BrowserConfig, openInBackground bool, profileArgs []string, hasProfile bool, hasCustomArgs bool) []string {
+	var openArgs []string
+	if config.AppType == "bundleId" {
+		openArgs = []string{"-b", config.Name}
+	} else {
+		openArgs = []string{"-a", config.Name}
 	}
 
-	// Try to find matching browser by bundle ID
-	var matchedBrowser *browserInfo
-	for _, browser := range browsersJson {
-		if browser.ID == identifier || browser.AppName == identifier {
-			matchedBrowser = &browser
-			break
+	if openInBackground {
+		openArgs = append(openArgs, "-g")
+	}
+
+	// Add -n flag if profile is used (required for profile switching)
+	if hasProfile {
+		openArgs = append(openArgs, "-n")
+	}
+
+	// Add --args if we have profile args or custom args
+	if hasProfile || hasCustomArgs {
+		if !slices.Contains(config.Args, "--args") {
+			openArgs = append(openArgs, "--args")
 		}
+		if hasProfile {
+			openArgs = append(openArgs, profileArgs...)
+		}
+		if hasCustomArgs {
+			openArgs = append(openArgs, config.Args...)
+		} else {
+			openArgs = append(openArgs, config.URL)
+		}
+	} else {
+		openArgs = append(openArgs, config.URL)
 	}
+	return openArgs
+}
 
+func resolveBrowserProfileArgs(identifier string, profile string) ([]string, bool) {
+	_, args, ok := resolveBrowserProfileDetails(identifier, profile)
+	return args, ok
+}
+
+func resolveBrowserProfileDetails(identifier string, profile string) (*browserInfo, []string, bool) {
+	matchedBrowser := lookupBrowser(identifier)
 	if matchedBrowser == nil {
-		return nil, false
+		return nil, nil, false
 	}
 
 	slog.Debug("Browser found in browsers.json", "identifier", identifier, "type", matchedBrowser.Type)
@@ -172,35 +224,35 @@ func resolveBrowserProfileArgs(identifier string, profile string) ([]string, boo
 	if profile != "" {
 		switch matchedBrowser.Type {
 		case "Chromium":
-			homeDir, err := util.UserHomeDir()
+			homeDir, err := getCachedHomeDir()
 			if err != nil {
 				slog.Info("Error getting home directory", "error", err)
-				return nil, false
+				return matchedBrowser, nil, false
 			}
 
 			localStatePath := filepath.Join(homeDir, "Library/Application Support", matchedBrowser.ConfigDirRelative, "Local State")
 			profilePath, ok := parseProfiles(localStatePath, profile)
 			if ok {
-				return []string{"--profile-directory=" + profilePath}, true
+				return matchedBrowser, []string{"--profile-directory=" + profilePath}, true
 			}
 		case "Firefox":
-			homeDir, err := util.UserHomeDir()
+			homeDir, err := getCachedHomeDir()
 			if err != nil {
 				slog.Info("Error getting home directory", "error", err)
-				return nil, false
+				return matchedBrowser, nil, false
 			}
 
 			profilesIniPath := filepath.Join(homeDir, "Library/Application Support", matchedBrowser.ConfigDirRelative, "profiles.ini")
 			profileName, ok := parseFirefoxProfiles(profilesIniPath, profile)
 			if ok {
-				return []string{"-P", profileName}, true
+				return matchedBrowser, []string{"-P", profileName}, true
 			}
 		default:
 			slog.Info("Browser is not a supported browser type, skipping profile detection", "identifier", identifier)
 		}
 	}
 
-	return nil, false
+	return matchedBrowser, nil, false
 }
 
 func readFirefoxProfileNames(profilesIniPath string) []string {
@@ -231,135 +283,114 @@ func parseFirefoxProfiles(profilesIniPath string, profile string) (string, bool)
 	return "", false
 }
 
-func chromiumInfoCache(localStatePath string) (map[string]interface{}, bool) {
+// loadChromiumLocalState loads and caches profile mappings from Chromium's Local State JSON,
+// invalidating automatically when the file's mtime or size changes.
+func loadChromiumLocalState(localStatePath string) (cachedLocalState, bool) {
+	stat, err := os.Stat(localStatePath)
+	if err != nil {
+		slog.Info("Error reading Local State file", "path", localStatePath, "error", err)
+		return cachedLocalState{}, false
+	}
+
+	modNano := stat.ModTime().UnixNano()
+	size := stat.Size()
+
+	localStateMu.RLock()
+	cached, ok := localStateCache[localStatePath]
+	localStateMu.RUnlock()
+	if ok && cached.modTimeNano == modNano && cached.size == size {
+		return cached, true
+	}
+
 	data, err := os.ReadFile(localStatePath)
 	if err != nil {
 		slog.Info("Error reading Local State file", "path", localStatePath, "error", err)
-		return nil, false
+		return cachedLocalState{}, false
 	}
 
-	var localState map[string]interface{}
-	if err := json.Unmarshal(data, &localState); err != nil {
+	var parsed struct {
+		Profile struct {
+			InfoCache map[string]struct {
+				Name string `json:"name"`
+			} `json:"info_cache"`
+		} `json:"profile"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
 		slog.Info("Error parsing Local State JSON", "error", err)
-		return nil, false
+		return cachedLocalState{}, false
 	}
-
-	profiles, ok := localState["profile"].(map[string]interface{})
-	if !ok {
-		slog.Info("Could not find profile section in Local State")
-		return nil, false
-	}
-
-	infoCache, ok := profiles["info_cache"].(map[string]interface{})
-	if !ok {
+	if parsed.Profile.InfoCache == nil {
 		slog.Info("Could not find info_cache in profile section")
-		return nil, false
+		return cachedLocalState{}, false
 	}
 
-	return infoCache, true
+	nameToPath := make(map[string]string, len(parsed.Profile.InfoCache))
+	pathToName := make(map[string]string, len(parsed.Profile.InfoCache))
+	sortedNames := make([]string, 0, len(parsed.Profile.InfoCache))
+	for profilePath, info := range parsed.Profile.InfoCache {
+		if info.Name != "" {
+			if _, exists := nameToPath[info.Name]; !exists {
+				nameToPath[info.Name] = profilePath
+			}
+			pathToName[profilePath] = info.Name
+			sortedNames = append(sortedNames, info.Name)
+		}
+	}
+	slices.Sort(sortedNames)
+
+	entry := cachedLocalState{
+		modTimeNano: modNano,
+		size:        size,
+		nameToPath:  nameToPath,
+		pathToName:  pathToName,
+		sortedNames: sortedNames,
+	}
+
+	localStateMu.Lock()
+	localStateCache[localStatePath] = entry
+	localStateMu.Unlock()
+	return entry, true
 }
 
 func getAllChromiumProfiles(localStatePath string) []string {
-	cache, ok := chromiumInfoCache(localStatePath)
+	cached, ok := loadChromiumLocalState(localStatePath)
 	if !ok {
 		return []string{}
 	}
-
-	var names []string
-	for _, info := range cache {
-		profileInfo, ok := info.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		name, ok := profileInfo["name"].(string)
-		if !ok {
-			continue
-		}
-		names = append(names, name)
-	}
-	slices.Sort(names)
-	return names
+	return append([]string(nil), cached.sortedNames...)
 }
 
 func parseProfiles(localStatePath string, profile string) (string, bool) {
-	infoCache, ok := chromiumInfoCache(localStatePath)
+	cached, ok := loadChromiumLocalState(localStatePath)
 	if !ok {
 		return "", false
 	}
 
-	// Look for the specified profile
-	for profilePath, info := range infoCache {
-		profileInfo, ok := info.(map[string]interface{})
-		if !ok {
-			continue
-		}
-
-		name, ok := profileInfo["name"].(string)
-		if !ok {
-			continue
-		}
-
-		if name == profile {
-			slog.Info("Found profile by name", "name", name, "path", profilePath)
-			return profilePath, true
-		}
+	if profilePath, found := cached.nameToPath[profile]; found {
+		slog.Info("Found profile by name", "name", profile, "path", profilePath)
+		return profilePath, true
 	}
 
 	// If we didn't find the profile, try to find it by profile folder name
 	slog.Debug("Could not find profile in browser profiles, trying to find by profile path", "profile", profile)
-	for profilePath, info := range infoCache {
-		if profilePath == profile {
-			// Try to get the profile name of the profile we want the user to use instead
-			if profileInfo, ok := info.(map[string]interface{}); ok {
-				if name, ok := profileInfo["name"].(string); ok {
-					slog.Warn("Found profile using profile path", "path", profilePath, "name", name, "suggestion", "Please use the profile name instead")
-				}
-			}
-			return profilePath, true
-		}
+	if name, found := cached.pathToName[profile]; found {
+		slog.Warn("Found profile using profile path", "path", profile, "name", name, "suggestion", "Please use the profile name instead")
+		return profile, true
 	}
 
-	var profileNames []string
-	for _, info := range infoCache {
-		profileInfo, ok := info.(map[string]interface{})
-		if !ok {
-			continue
-		}
-
-		name, ok := profileInfo["name"].(string)
-		if !ok {
-			continue
-		}
-
-		profileNames = append(profileNames, name)
-	}
-	slog.Warn("Could not find profile in browser profiles.", "Expected profile", profile, "Available profiles", strings.Join(profileNames, ", "))
-
+	slog.Warn("Could not find profile in browser profiles.", "Expected profile", profile, "Available profiles", strings.Join(cached.sortedNames, ", "))
 	return "", false
 }
 
 // GetProfilesForBrowser returns available profile names for a given browser app name or bundle ID.
 // Returns empty slice if browser not in browsers.json, not supported, or profile files are unreadable.
 func GetProfilesForBrowser(identifier string) []string {
-	var browsersJson []browserInfo
-	if err := json.Unmarshal(browsersJsonData, &browsersJson); err != nil {
-		slog.Info("Error parsing browsers.json", "error", err)
-		return []string{}
-	}
-
-	var matchedBrowser *browserInfo
-	for i := range browsersJson {
-		if browsersJson[i].ID == identifier || browsersJson[i].AppName == identifier {
-			matchedBrowser = &browsersJson[i]
-			break
-		}
-	}
-
+	matchedBrowser := lookupBrowser(identifier)
 	if matchedBrowser == nil {
 		return []string{}
 	}
 
-	homeDir, err := util.UserHomeDir()
+	homeDir, err := getCachedHomeDir()
 	if err != nil {
 		slog.Info("Error getting home directory", "error", err)
 		return []string{}
