@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"finicky/util"
 	"fmt"
 	"log/slog"
@@ -11,16 +12,67 @@ import (
 	"github.com/dop251/goja"
 )
 
+var (
+	apiProgMu    sync.RWMutex
+	apiProgCache = make(map[[32]byte]*goja.Program)
+
+	helperProgsOnce      sync.Once
+	getConfigProg        *goja.Program
+	validateConfigProg   *goja.Program
+	getConfigStateProg   *goja.Program
+	getConfigOptionsProg *goja.Program
+	mergeConfigProg      *goja.Program
+)
+
+func initHelperPrograms() {
+	helperProgsOnce.Do(func() {
+		getConfigProg = goja.MustCompile("getConfig.js", "finickyConfigAPI.getConfiguration(namespace)", false)
+		validateConfigProg = goja.MustCompile("validateConfig.js", "finickyConfigAPI.validateConfig(finalConfig)", false)
+		getConfigStateProg = goja.MustCompile("getConfigState.js", "finickyConfigAPI.getConfigState(finalConfig)", false)
+		getConfigOptionsProg = goja.MustCompile("getConfigOptions.js", `({
+			keepRunning:     finickyConfigAPI.getOption('keepRunning',     finalConfig, true),
+			hideIcon:        finickyConfigAPI.getOption('hideIcon',        finalConfig, false),
+			logRequests:     finickyConfigAPI.getOption('logRequests',     finalConfig, false),
+			checkForUpdates: finickyConfigAPI.getOption('checkForUpdates', finalConfig, true)
+		})`, false)
+		mergeConfigProg = goja.MustCompile("mergeConfig.js", `Object.assign({}, finalConfig, { handlers: (finalConfig.handlers || []).concat(_jsonHandlers) })`, false)
+	})
+}
+
+func getCompiledAPIProgram(apiContent []byte) (*goja.Program, error) {
+	sum := sha256.Sum256(apiContent)
+	apiProgMu.RLock()
+	prog := apiProgCache[sum]
+	apiProgMu.RUnlock()
+	if prog != nil {
+		return prog, nil
+	}
+
+	compiled, err := goja.Compile("finickyConfigAPI.js", string(apiContent), false)
+	if err != nil {
+		return nil, err
+	}
+
+	apiProgMu.Lock()
+	apiProgCache[sum] = compiled
+	apiProgMu.Unlock()
+	return compiled, nil
+}
+
 type VM struct {
 	// mu serializes all use of runtime, which is not safe for concurrent use.
 	// The VM is shared by the URL event loop, the REST API's handlers and the
 	// update checker, so every access must go through Run or a method that
 	// takes mu.
-	mu              sync.Mutex
-	runtime         *goja.Runtime
-	namespace       string
-	isJSConfig      bool
-	usesWindowTitle bool
+	mu                 sync.Mutex
+	runtime            *goja.Runtime
+	namespace          string
+	isJSConfig         bool
+	usesWindowTitle    bool
+	openUrlFn          goja.Callable
+	finalConfigVal     goja.Value
+	mergedConfigVal    goja.Value
+	mergedRulesVersion uint64
 }
 
 // ConfigOptions holds the values of all runtime config options.
@@ -84,17 +136,23 @@ func (vm *VM) UsesWindowTitle() bool {
 }
 
 func (vm *VM) setup(apiContent []byte, content []byte) error {
+	initHelperPrograms()
 
 	vm.runtime.Set("self", vm.runtime.GlobalObject())
 	vm.runtime.Set("console", GetConsoleMap())
 
 	slog.Debug("Evaluating API script...")
-	if _, err := vm.runtime.RunString(string(apiContent)); err != nil {
+	apiProg, err := getCompiledAPIProgram(apiContent)
+	if err != nil {
+		return fmt.Errorf("failed to compile api script: %v", err)
+	}
+	if _, err := vm.runtime.RunProgram(apiProg); err != nil {
 		return fmt.Errorf("failed to run api script: %v", err)
 	}
 	slog.Debug("Done evaluating API script")
 
-	userAPI := vm.runtime.Get("finickyConfigAPI").ToObject(vm.runtime).Get("utilities").ToObject(vm.runtime)
+	apiObj := vm.runtime.Get("finickyConfigAPI").ToObject(vm.runtime)
+	userAPI := apiObj.Get("utilities").ToObject(vm.runtime)
 	finicky := make(map[string]interface{})
 	for _, key := range userAPI.Keys() {
 		finicky[key] = userAPI.Get(key)
@@ -117,14 +175,15 @@ func (vm *VM) setup(apiContent []byte, content []byte) error {
 	}
 
 	vm.runtime.Set("namespace", vm.namespace)
-	finalConfig, err := vm.runtime.RunString("finickyConfigAPI.getConfiguration(namespace)")
+	finalConfig, err := vm.runtime.RunProgram(getConfigProg)
 	if err != nil {
 		return fmt.Errorf("failed to get merged config: %v", err)
 	}
 
 	vm.runtime.Set("finalConfig", finalConfig)
+	vm.finalConfigVal = finalConfig
 
-	validConfig, err := vm.runtime.RunString("finickyConfigAPI.validateConfig(finalConfig)")
+	validConfig, err := vm.runtime.RunProgram(validateConfigProg)
 	if err != nil {
 		return fmt.Errorf("failed to validate config: %v", err)
 	}
@@ -132,13 +191,61 @@ func (vm *VM) setup(apiContent []byte, content []byte) error {
 		return fmt.Errorf("configuration is invalid")
 	}
 
+	openUrlVal := apiObj.Get("openUrlValidated")
+	if openUrlVal == nil || goja.IsUndefined(openUrlVal) {
+		openUrlVal = apiObj.Get("openUrl")
+	}
+	fn, ok := goja.AssertFunction(openUrlVal)
+	if !ok {
+		return fmt.Errorf("finickyConfigAPI.openUrl is not callable")
+	}
+	vm.openUrlFn = fn
+
 	return nil
+}
+
+// CallOpenURLLocked invokes finickyConfigAPI.openUrlValidated directly with cached
+// merged config. Caller must already hold vm.mu (via vm.Run).
+func (vm *VM) CallOpenURLLocked(
+	runtime *goja.Runtime,
+	resolvedURL string,
+	originalURL string,
+	openerVal func(*goja.Runtime) goja.Value,
+	rulesVersion uint64,
+	jsonHandlers []map[string]interface{},
+) (goja.Value, error) {
+	cfgVal := vm.finalConfigVal
+	if vm.isJSConfig && len(jsonHandlers) > 0 {
+		if vm.mergedConfigVal == nil || vm.mergedRulesVersion != rulesVersion {
+			runtime.Set("_jsonHandlers", jsonHandlers)
+			merged, err := runtime.RunProgram(mergeConfigProg)
+			if err != nil {
+				return nil, fmt.Errorf("failed to merge json handlers: %v", err)
+			}
+			vm.mergedConfigVal = merged
+			vm.mergedRulesVersion = rulesVersion
+		}
+		cfgVal = vm.mergedConfigVal
+	}
+
+	var opVal goja.Value = goja.Null()
+	if openerVal != nil {
+		opVal = openerVal(runtime)
+	}
+
+	return vm.openUrlFn(
+		goja.Undefined(),
+		runtime.ToValue(resolvedURL),
+		opVal,
+		runtime.ToValue(originalURL),
+		cfgVal,
+	)
 }
 
 func (vm *VM) GetConfigState() *ConfigState {
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
-	state, err := vm.runtime.RunString("finickyConfigAPI.getConfigState(finalConfig)")
+	state, err := vm.runtime.RunProgram(getConfigStateProg)
 	if err != nil {
 		slog.Error("Failed to get config state", "error", err)
 		return nil
@@ -183,13 +290,7 @@ func (vm *VM) GetAllConfigOptions() ConfigOptions {
 	}
 	vm.mu.Lock()
 	defer vm.mu.Unlock()
-	script := `({
-		keepRunning:     finickyConfigAPI.getOption('keepRunning',     finalConfig, true),
-		hideIcon:        finickyConfigAPI.getOption('hideIcon',        finalConfig, false),
-		logRequests:     finickyConfigAPI.getOption('logRequests',     finalConfig, false),
-		checkForUpdates: finickyConfigAPI.getOption('checkForUpdates', finalConfig, true)
-	})`
-	val, err := vm.runtime.RunString(script)
+	val, err := vm.runtime.RunProgram(getConfigOptionsProg)
 	if err != nil {
 		slog.Error("Failed to get config options", "error", err)
 		return defaults

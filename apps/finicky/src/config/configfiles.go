@@ -145,15 +145,17 @@ func (cfw *ConfigFileWatcher) BundleConfig() (string, string, error) {
 	bundlePath := GetBundlePath(transformedPath)
 
 	result := api.Build(api.BuildOptions{
-		EntryPoints: []string{transformedPath},
-		Outfile:     bundlePath,
-		Bundle:      true,
-		Write:       true,
-		LogLevel:    api.LogLevelError,
-		Platform:    api.PlatformNeutral,
-		Target:      api.ES2015,
-		Format:      api.FormatIIFE,
-		GlobalName:  cfw.namespace,
+		EntryPoints:      []string{transformedPath},
+		Outfile:          bundlePath,
+		Bundle:           true,
+		Write:            true,
+		MinifyWhitespace: true,
+		MinifySyntax:     true,
+		LogLevel:         api.LogLevelError,
+		Platform:         api.PlatformNeutral,
+		Target:           api.ES2015,
+		Format:           api.FormatIIFE,
+		GlobalName:       cfw.namespace,
 		Loader: map[string]api.Loader{
 			".ts.symlink": api.LoaderTS,
 			".js.symlink": api.LoaderJS,

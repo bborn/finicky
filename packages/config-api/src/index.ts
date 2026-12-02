@@ -83,53 +83,65 @@ export function openUrl(
   urlString: string,
   opener: ProcessInfo | null,
   originalUrlString: string | null,
-  config: object
+  config: object,
+  skipValidation: boolean = false
 ) {
   try {
-  if (!validateConfig(config)) {
-    throw new Error("Invalid config");
-  }
-
-  let url = new FinickyURL(urlString, opener);
-
-  const options: OpenUrlOptions = {
-    opener: opener,
-  };
-
-  if (originalUrlString) {
-    options.originalUrl = new FinickyURL(originalUrlString, opener);
-  }
-
-  let error: string | undefined;
-
-  try {
-    if (config.rewrite) {
-      for (const rewrite of config.rewrite) {
-        if (isMatch(rewrite.match, url, options)) {
-          url = rewriteUrl(rewrite.url, url, options);
-        }
-      }
+    if (!skipValidation && !validateConfig(config)) {
+      throw new Error("Invalid config");
     }
 
-    if (config.handlers) {
-      for (const [index, handler] of config.handlers.entries()) {
-        if (isMatch(handler.match, url, options)) {
-          return {
-            browser: resolveBrowser(handler.browser, url, options),
-          };
+    let url = new FinickyURL(urlString, opener);
+
+    const options: OpenUrlOptions = {
+      opener: opener,
+    };
+
+    if (originalUrlString) {
+      let cachedOriginalUrl: FinickyURL | undefined;
+      Object.defineProperty(options, "originalUrl", {
+        enumerable: true,
+        configurable: true,
+        get() {
+          if (!cachedOriginalUrl) {
+            cachedOriginalUrl = new FinickyURL(originalUrlString, opener);
+          }
+          return cachedOriginalUrl;
+        },
+      });
+    }
+
+    let error: string | undefined;
+    const typedConfig = config as Config;
+
+    try {
+      if (typedConfig.rewrite) {
+        for (const rewrite of typedConfig.rewrite) {
+          if (isMatch(rewrite.match, url, options)) {
+            url = rewriteUrl(rewrite.url, url, options);
+          }
         }
       }
+
+      if (typedConfig.handlers) {
+        for (const handler of typedConfig.handlers) {
+          if (isMatch(handler.match, url, options)) {
+            return {
+              browser: resolveBrowser(handler.browser, url, options, skipValidation),
+            };
+          }
+        }
+      }
+    } catch (ex: unknown) {
+      error = ex instanceof Error ? ex.message : String(ex);
     }
-  } catch (ex: unknown) {
-    error = ex instanceof Error ? ex.message : String(ex);
-  }
 
-  const browser = resolveBrowser(config.defaultBrowser, url, options);
+    const browser = resolveBrowser(typedConfig.defaultBrowser, url, options, skipValidation);
 
-  return {
-    browser,
-    error,
-  };
+    return {
+      browser,
+      error,
+    };
   } catch (ex: unknown) {
     throw new Error(
       JSON.stringify(
@@ -143,6 +155,15 @@ export function openUrl(
       )
     );
   }
+}
+
+export function openUrlValidated(
+  urlString: string,
+  opener: ProcessInfo | null,
+  originalUrlString: string | null,
+  config: object
+) {
+  return openUrl(urlString, opener, originalUrlString, config, true);
 }
 
 export function createBrowserConfig(
@@ -184,10 +205,42 @@ export function resolveBrowserInfo(
   return { name, appType, profile: profile || "" };
 }
 
+const validAppTypes = new Set<string>(["appName", "bundleId", "path", "none"]);
+
+function isValidResolvedBrowser(config: unknown): config is string | BrowserConfig | null {
+  if (config === null || typeof config === "string") {
+    return true;
+  }
+  if (typeof config !== "object" || Array.isArray(config)) {
+    return false;
+  }
+  const c = config as Record<string, unknown>;
+  if (typeof c.name !== "string") {
+    return false;
+  }
+  if (c.appType !== undefined && (typeof c.appType !== "string" || !validAppTypes.has(c.appType))) {
+    return false;
+  }
+  if (c.openInBackground !== undefined && typeof c.openInBackground !== "boolean") {
+    return false;
+  }
+  if (c.profile !== undefined && typeof c.profile !== "string") {
+    return false;
+  }
+  if (c.args !== undefined) {
+    if (!Array.isArray(c.args)) return false;
+    for (let i = 0; i < c.args.length; i++) {
+      if (typeof c.args[i] !== "string") return false;
+    }
+  }
+  return true;
+}
+
 export function resolveBrowser(
   browser: BrowserSpecification,
   url: URL | FinickyURL,
-  options: OpenUrlOptions
+  options: OpenUrlOptions,
+  fastCheck: boolean = false
 ): BrowserConfigStrict {
   const config =
     typeof browser === "function" ? browser(url, options) : browser;
@@ -203,6 +256,11 @@ export function resolveBrowser(
         2
       )
     );
+  }
+
+  if (fastCheck && isValidResolvedBrowser(config)) {
+    const browserConfig = createBrowserConfig(config);
+    return { ...browserConfig, url: url.href };
   }
 
   try {

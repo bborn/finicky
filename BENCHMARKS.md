@@ -71,3 +71,16 @@ BENCH app.ColdStart(cold-cache)                    p50= 30.025ms min= 29.759ms (
 BENCH app.ColdStart(warm-cache)                    p50= 24.387ms p95= 25.840ms (was p50=34.460ms, -29.2% vs baseline)
 BENCH AppleEvent->Chrome(SingletonSocket) [e2e]    p50=  1.645ms p95=  2.982ms
 ```
+
+### Step 4: Precompiled Goja API Program, Skip Per-URL Zod Validation, Direct `goja.Object` Extraction, Lazy `originalUrl`, Fast Shortener Host Map, & Minified Bundles
+- Files: `packages/config-api/package.json`, `packages/config-api/src/index.ts`, `packages/config-api/src/wildcard.ts`, `config/vm.go`, `config/console.go`, `config/configfiles.go`, `resolver/resolver.go`, `shorturl/resolver.go`, `window/server.go`, `browser/launch_darwin.go`
+```
+BENCH config.BundleConfig(cold)                    p50=  5.222ms p95=  8.647ms (was p50=382.387ms, -98.6%)
+BENCH config.VM.New+State+Opts                     p50=  4.523ms p95= 14.552ms (was p50=12.888ms, -64.9%)
+BENCH resolver.ResolveURL(cold-first)              val=  0.333ms               (was 1.231ms, -72.9%)
+BENCH ResolveURL/ALL-MIXED                         p50=  0.271ms p95=  0.614ms p99=  0.985ms (was p50=0.826ms, p99=2.049ms)
+BENCH app.ColdStart(cold-cache)                    p50= 27.500ms min= 27.262ms (was p50=639.876ms, -95.7%)
+BENCH app.ColdStart(warm-cache)                    p50= 22.634ms p95= 23.531ms (was p50=34.460ms, -34.3%)
+BENCH AppleEvent->Resolve(dry-run) [full-e2e]      p50=  0.611ms p95=  1.224ms p99=  1.489ms (was p50=1.442ms, p95=3.605ms)
+BENCH AppleEvent->Chrome(SingletonSocket) [e2e]    p50=  0.829ms p95=  1.907ms max=  2.006ms (vs baseline open -n: ~50-807ms)
+```

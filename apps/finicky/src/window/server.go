@@ -91,7 +91,7 @@ func (h *sseHub) broadcast(event string, data interface{}) {
 }
 
 func (h *sseHub) broadcastRaw(event string, payload []byte) {
-	msg := fmt.Sprintf("event: %s\ndata: %s\n\n", event, payload)
+	msg := "event: " + event + "\ndata: " + string(payload) + "\n\n"
 	h.mu.Lock()
 	if event == "log" {
 		h.logBacklog = append(h.logBacklog, msg)

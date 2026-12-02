@@ -131,7 +131,7 @@ static int launchWithNSWorkspace(
 static void activateRunningPID(int pid) {
     @autoreleasepool {
         NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pid];
-        if (!app) return;
+        if (!app || [app isActive]) return;
         if (@available(macOS 14.0, *)) {
             if (NSApp) {
                 dispatch_async(dispatch_get_main_queue(), ^{
