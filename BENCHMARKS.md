@@ -1,0 +1,46 @@
+# Finicky Performance Benchmarks & Hill-Climb Log
+
+## System & Environment
+- Machine: Apple Silicon (`arm64`), macOS 15.2 (Build 24C101)
+- Reference Baseline: upstream `main` (`678bb13`, same URL/config/browser pipeline as installed v4.2.2)
+- Test Config: Bruno's live `/Users/bruno/.finicky.js` (34,368 bytes, 1,996 lines, 282 rules, `logRequests: true`)
+- Chrome `Local State`: `/Users/bruno/Library/Application Support/Google/Chrome/Local State` (22 KB, 4 profiles)
+
+## Forensic Findings from Real Logs (`/Users/bruno/Library/Logs/Finicky/*.log` + macOS Unified Logs)
+1. **Browser handoff via `open -a 'Google Chrome' -n --args ...` (`apps/finicky/src/browser/launcher.go`)**:
+   - Observed in Finicky logs: `41ms – 213ms` typical, up to `807.01ms` (`05:41:49`) just for `/usr/bin/open` to return.
+   - Observed in macOS unified logs (`06:35:18`): even after `open` returned in `42ms`, the spawned transient `Google Chrome` Mach-O process (`PID 35708`) spent **another `304ms`** running `CodeSigningHelper`, `SecKeyVerifySignature`, `SecTrustEvaluateIfNecessary`, `CHECKIN`, `SETFRONT`, and finally sending the args over `SingletonSocket` to the real Chrome (`PID 45010`) before exiting (`509ms` total from initial open!).
+2. **Hidden `NSWindow` / `WKWebView` wakeup on URL events (`main.m` / `window.m`)**:
+   - Unified logs at `05:41:49`, `06:35:18`, `08:04:13`, `08:05:05`, `08:05:36` show that `launchservicesd` `SETFRONT` caused AppKit `order window front conditionally`, waking suspended `WKWebView` XPC processes (`WebContent`, `Network`, `GPU`) on Finicky's main thread (`~50–168ms` before Go `URL received` at `06:35:18`).
+   - Closing the window kept `[window setReleasedWhenClosed:NO]` and `WKWebView` alive permanently.
+3. **Cold start & config reload `goja-babel` transform (`apps/finicky/src/config/configfiles.go`)**:
+   - Observed in Finicky logs: `586.24ms` at `05:41:37`, `475.39ms` at `06:36:03` (plus an immediate duplicate reload at `06:36:03.992`).
+   - `babelTransform` initialized `goja-babel` and transformed the entire 34 KB config *before* checking if the transformed cache file already existed, even when the config contains zero ES2018 named capture groups (`(?<`).
+4. **Synchronous `AXUIElementCopyAttributeValue` on AppKit main thread (`apps/finicky/src/main.m`)**:
+   - Measured cold IPC latency against live apps: `45.7ms` (`Finder`), `15.6ms` (`bb`), `14.7ms` (`Google Chrome`), with a default 6.0s timeout, executed unconditionally on every URL even when the config never accesses `opener.windowTitle`.
+5. **Per-URL Zod validation + `core-js` URL + JSON round-trip + unbuffered `urlListener` (`packages/config-api/src/index.ts`, `resolver.go`, `main.go`)**:
+   - `finickyConfigAPI.openUrl` runs full Zod `ConfigSchema.parse(config)` and `BrowserSpecificationSchema.parse(...)` on every single URL open, constructs `core-js` `FinickyURL` twice, recompiles `evalScript`, and round-trips through `json.Marshal` + `json.Unmarshal`.
+   - `version.GetCurrentVersion()` shells out to `/usr/bin/defaults read` (`~5–24ms` per call) multiple times on startup.
+   - `browser.resolveBrowserProfileArgs` re-parses `browsers.json` and reads/parses Chrome `Local State` from disk on every URL.
+
+---
+
+## Hill-Climb Progression
+
+### Step 0: Baseline (`678bb13` + benchmark harness)
+```
+BENCH version.GetCurrentVersion (n=20): p50=5.157ms p95=24.090ms max=24.090ms
+BENCH config.BundleConfig(cold)            n=5   min=380.890ms p50=382.387ms p95=576.867ms p99=576.867ms max=576.867ms mean=425.868ms
+BENCH config.BundleConfig(warm)            n=50  min=  0.007ms p50=  0.008ms p95=  0.015ms p99=  0.028ms max=  0.028ms mean=  0.010ms
+BENCH config.VM.New+State+Opts             n=20  min= 11.408ms p50= 12.888ms p95= 15.792ms p99= 17.879ms max= 17.879ms mean= 12.920ms
+BENCH resolver.ResolveURL(cold-first)      n=1   val=  1.231ms
+BENCH ResolveURL/ALL-MIXED                 n=400 min=  0.690ms p50=  0.826ms p95=  1.091ms p99=  2.049ms max=  3.790ms mean=  0.872ms
+BENCH browser.resolveBrowserProfileArgs    n=200 min=  0.152ms p50=  0.162ms p95=  0.304ms p99=  2.510ms max=  3.518ms mean=  0.215ms
+BENCH app.ColdStart(cold-cache)            n=5   min=605.194ms p50=639.876ms p95=901.691ms p99=901.691ms max=901.691ms mean=694.094ms
+BENCH app.ColdStart(warm-cache)            n=10  min= 33.029ms p50= 34.460ms p95= 35.858ms p99= 35.858ms max= 35.858ms mean= 34.157ms
+BENCH AppleEvent->Resolve(dry-run) [e2e]   n=40  min=  1.029ms p50=  1.442ms p95=  3.605ms p99=  3.644ms max=  3.644ms mean=  1.541ms
+BENCH AppleEvent->open(Dummy) [go-only]    n=40  min= 74.890ms p50= 99.420ms p95=138.360ms p99=327.830ms max=327.830ms mean=105.383ms
+BENCH AppleEvent->open(Dummy) [full-e2e]   n=40  min= 75.428ms p50=100.452ms p95=139.585ms p99=328.911ms max=328.911ms mean=106.586ms
+BENCH handoff.open(-a Dummy -n)            n=15  min= 37.106ms p50= 59.759ms p95=143.950ms p99=143.950ms max=143.950ms mean= 67.309ms
+BENCH handoff.SingletonSocket(AF_UNIX)     n=100 min=  0.028ms p50=  0.044ms p95=  0.147ms p99=  0.336ms max=  0.336ms mean=  0.058ms
+```
