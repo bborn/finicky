@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 )
@@ -15,47 +14,86 @@ import (
 var shortenerDomainsFS embed.FS
 
 // Common URL shortener domains
-var shortenerDomains []string
+var (
+	shortenerDomains []string
+	shortenerSet     map[string]struct{}
+)
 
 func init() {
 	// Load shortener domains from embedded JSON file
 	data, err := shortenerDomainsFS.ReadFile("shortener_domains.json")
 	if err != nil {
 		slog.Error("Failed to read shortener domains file", "error", err)
-		// Fallback to empty list if file cannot be read
 		shortenerDomains = []string{}
+		shortenerSet = map[string]struct{}{}
 		return
 	}
 
 	if err := json.Unmarshal(data, &shortenerDomains); err != nil {
 		slog.Error("Failed to parse shortener domains JSON", "error", err)
-		// Fallback to empty list if JSON is invalid
 		shortenerDomains = []string{}
+		shortenerSet = map[string]struct{}{}
+		return
+	}
+
+	shortenerSet = make(map[string]struct{}, len(shortenerDomains))
+	for _, d := range shortenerDomains {
+		shortenerSet[strings.ToLower(d)] = struct{}{}
+	}
+}
+
+// extractHost returns the lowercase hostname[:port] from a URL string without
+// allocating a full net/url.URL struct on the non-shortener fast path.
+func extractHost(rawURL string) string {
+	idx := strings.Index(rawURL, "://")
+	if idx < 0 {
+		return ""
+	}
+	rest := rawURL[idx+3:]
+	if slash := strings.IndexAny(rest, "/?#"); slash >= 0 {
+		rest = rest[:slash]
+	}
+	if at := strings.LastIndexByte(rest, '@'); at >= 0 {
+		rest = rest[at+1:]
+	}
+	if colon := strings.LastIndexByte(rest, ':'); colon >= 0 && !strings.Contains(rest[colon:], "]") {
+		rest = rest[:colon]
+	}
+	return strings.ToLower(rest)
+}
+
+func isShortenerHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if _, ok := shortenerSet[host]; ok {
+		return true
+	}
+	for {
+		dot := strings.IndexByte(host, '.')
+		if dot < 0 || dot+1 >= len(host) {
+			return false
+		}
+		host = host[dot+1:]
+		if _, ok := shortenerSet[host]; ok {
+			return true
+		}
 	}
 }
 
 // ResolveURL resolves a potentially shortened URL to its final destination by following HTTP redirects, so
 // the matcher can match the final URL instead of the short URL.
 func ResolveURL(originalURL string) (string, error) {
-	parsedURL, err := url.Parse(originalURL)
-	if err != nil {
-		return originalURL, fmt.Errorf("failed to parse URL: %v", err)
-	}
-
-	// Check if the domain is a known URL shortener
-	isShortURL := false
-	for _, domain := range shortenerDomains {
-		if strings.HasSuffix(parsedURL.Host, domain) {
-			isShortURL = true
-			break
-		}
-	}
-
-	if !isShortURL {
+	host := extractHost(originalURL)
+	if host == "" {
 		return originalURL, nil
 	}
 
-	slog.Debug("URL host looks like a short URL", "host", parsedURL.Host)
+	if !isShortenerHost(host) {
+		return originalURL, nil
+	}
+
+	slog.Debug("URL host looks like a short URL", "host", host)
 
 	var lastUrl string
 
@@ -133,5 +171,4 @@ func ResolveURL(originalURL string) (string, error) {
 
 	// If both HEAD and GET failed, return original URL
 	return getReturnUrl(), fmt.Errorf("failed to resolve URL: no response received")
-
 }

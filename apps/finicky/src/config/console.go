@@ -9,34 +9,44 @@ import (
 	"github.com/dop251/goja"
 )
 
+func formatConsoleArg(arg goja.Value) string {
+	et := arg.ExportType()
+	if et == nil {
+		return arg.String()
+	}
+	k := et.Kind()
+	if k == reflect.Map || k == reflect.Struct || k == reflect.Ptr {
+		jsonString, err := json.MarshalIndent(arg.Export(), "", "  ")
+		if err == nil {
+			return string(jsonString)
+		}
+	}
+	return arg.String()
+}
+
 func GetConsoleMap() map[string]interface{} {
 	logFunction := func(level string) func(call goja.FunctionCall) goja.Value {
 		return func(call goja.FunctionCall) goja.Value {
-			var args []string
-			for _, arg := range call.Arguments {
-				if arg.ExportType() == nil {
-					args = append(args, arg.String())
-					continue
+			var msg string
+			switch len(call.Arguments) {
+			case 0:
+				msg = ""
+			case 1:
+				msg = formatConsoleArg(call.Arguments[0])
+			default:
+				args := make([]string, len(call.Arguments))
+				for i, arg := range call.Arguments {
+					args[i] = formatConsoleArg(arg)
 				}
-
-				if arg.ExportType() == nil || arg.ExportType().Kind() == reflect.Map || arg.ExportType().Kind() == reflect.Struct || arg.ExportType().Kind() == reflect.Ptr {
-					jsonString, err := json.MarshalIndent(arg.Export(), "", "  ")
-					if err != nil {
-						args = append(args, arg.String())
-					} else {
-						args = append(args, string(jsonString))
-					}
-				} else {
-					args = append(args, arg.String())
-				}
+				msg = strings.Join(args, " ")
 			}
 			switch level {
 			case "error":
-				slog.Error(strings.Join(args, " "))
+				slog.Error(msg)
 			case "warn":
-				slog.Warn(strings.Join(args, " "))
+				slog.Warn(msg)
 			default:
-				slog.Info(strings.Join(args, " "))
+				slog.Info(msg)
 			}
 			return goja.Undefined()
 		}

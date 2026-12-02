@@ -1,9 +1,9 @@
 package resolver
 
 import (
-	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"sync"
 
 	"finicky/browser"
@@ -23,22 +23,27 @@ type OpenerInfo struct {
 }
 
 var (
-	cachedRulesMu   sync.Mutex
-	cachedRulesFile rules.RulesFile
+	cachedRulesMu      sync.Mutex
+	cachedRulesFile    rules.RulesFile
+	cachedJSHandlers   []map[string]interface{}
+	cachedRulesVersion uint64
 )
 
-// SetCachedRules stores a snapshot of the JSON rules so evaluateURL can use
-// them without hitting disk on every URL open.
+// SetCachedRules stores a snapshot of the JSON rules and pre-converts them to JS
+// handlers so evaluateURL never converts or hits disk on URL opens.
 func SetCachedRules(rf rules.RulesFile) {
+	handlers := rules.ToJSHandlers(rf.Rules)
 	cachedRulesMu.Lock()
 	cachedRulesFile = rf
+	cachedJSHandlers = handlers
+	cachedRulesVersion++
 	cachedRulesMu.Unlock()
 }
 
-func getCachedRules() rules.RulesFile {
+func getCachedJSHandlers() ([]map[string]interface{}, uint64) {
 	cachedRulesMu.Lock()
 	defer cachedRulesMu.Unlock()
-	return cachedRulesFile
+	return cachedJSHandlers, cachedRulesVersion
 }
 
 // ResolveURL determines which browser to use for the given URL.
@@ -67,6 +72,62 @@ func mergeBackground(fromConfig *bool, requested bool) *bool {
 	return &requested
 }
 
+func isSet(v goja.Value) bool {
+	return v != nil && !goja.IsUndefined(v) && !goja.IsNull(v)
+}
+
+func extractBrowserResult(runtime *goja.Runtime, resVal goja.Value) (browser.BrowserResult, error) {
+	var out browser.BrowserResult
+	if !isSet(resVal) {
+		return out, fmt.Errorf("empty evaluation result")
+	}
+	resObj := resVal.ToObject(runtime)
+	if errVal := resObj.Get("error"); isSet(errVal) {
+		out.Error = errVal.String()
+	}
+	bVal := resObj.Get("browser")
+	if !isSet(bVal) {
+		return out, fmt.Errorf("missing browser in evaluation result")
+	}
+	bObj := bVal.ToObject(runtime)
+	if v := bObj.Get("name"); isSet(v) {
+		out.Browser.Name = v.String()
+	}
+	if v := bObj.Get("appType"); isSet(v) {
+		out.Browser.AppType = v.String()
+	}
+	if v := bObj.Get("profile"); isSet(v) {
+		out.Browser.Profile = v.String()
+	}
+	if v := bObj.Get("url"); isSet(v) {
+		out.Browser.URL = v.String()
+	}
+	if v := bObj.Get("openInBackground"); isSet(v) {
+		b := v.ToBoolean()
+		out.Browser.OpenInBackground = &b
+	}
+	if argsVal := bObj.Get("args"); isSet(argsVal) {
+		argsObj := argsVal.ToObject(runtime)
+		if lenVal := argsObj.Get("length"); isSet(lenVal) {
+			n := int(lenVal.ToInteger())
+			if n > 0 {
+				args := make([]string, n)
+				for i := 0; i < n; i++ {
+					elem := argsObj.Get(strconv.Itoa(i))
+					if isSet(elem) {
+						args[i] = elem.String()
+					}
+				}
+				out.Browser.Args = args
+			}
+		}
+	}
+	if out.Browser.Args == nil {
+		out.Browser.Args = []string{}
+	}
+	return out, nil
+}
+
 func evaluateURL(vm *config.VM, url string, opener *OpenerInfo) (*browser.BrowserConfig, error) {
 	// Resolve short URLs before taking the VM lock, since it may hit the network.
 	originalURL := url
@@ -75,68 +136,33 @@ func evaluateURL(vm *config.VM, url string, opener *OpenerInfo) (*browser.Browse
 		slog.Info("Failed to resolve short URL", "error", err, "url", url, "using", resolvedURL)
 	}
 
-	var openerMap map[string]interface{}
+	var openerBuilder func(*goja.Runtime) goja.Value
 	if opener != nil {
-		openerMap = map[string]interface{}{
-			"name":     opener.Name,
-			"bundleId": opener.BundleID,
-			"path":     opener.Path,
-		}
-		if opener.WindowTitle != "" {
-			openerMap["windowTitle"] = opener.WindowTitle
+		openerBuilder = func(rt *goja.Runtime) goja.Value {
+			obj := rt.NewObject()
+			_ = obj.Set("name", opener.Name)
+			_ = obj.Set("bundleId", opener.BundleID)
+			_ = obj.Set("path", opener.Path)
+			if opener.WindowTitle != "" {
+				_ = obj.Set("windowTitle", opener.WindowTitle)
+			}
+			return obj
 		}
 		slog.Debug("Setting opener", "name", opener.Name, "bundleId", opener.BundleID, "path", opener.Path, "windowTitle", opener.WindowTitle)
 	} else {
 		slog.Debug("No opener detected")
 	}
 
-	// When there is a JS config, append cached JSON rules as lower-priority handlers.
-	var evalScript string
-	var jsonHandlers interface{}
+	var jsonHandlers []map[string]interface{}
+	var rulesVer uint64
 	if vm.IsJSConfig() {
-		jsonHandlers = rules.ToJSHandlers(getCachedRules().Rules)
-		evalScript = `finickyConfigAPI.openUrl(url, opener, originalUrl, Object.assign({}, finalConfig, {
-			handlers: (finalConfig.handlers || []).concat(_jsonHandlers)
-		}))`
-	} else {
-		evalScript = "finickyConfigAPI.openUrl(url, opener, originalUrl, finalConfig)"
+		jsonHandlers, rulesVer = getCachedJSHandlers()
 	}
 
-	// The globals below are shared by every evaluation, so setting them and
-	// running the script must happen under one lock; otherwise a concurrent
-	// evaluation (e.g. /api/test-url while a real URL is opening) could swap
-	// in its own url or opener mid-run.
-	var resultJSON interface{}
-	err = vm.Run(func(runtime *goja.Runtime) error {
-		runtime.Set("originalUrl", originalURL)
-		runtime.Set("url", resolvedURL)
-		if openerMap != nil {
-			runtime.Set("opener", openerMap)
-		} else {
-			runtime.Set("opener", nil)
-		}
-		if jsonHandlers != nil {
-			runtime.Set("_jsonHandlers", jsonHandlers)
-		}
-		openResult, err := runtime.RunString(evalScript)
-		if err != nil {
-			return fmt.Errorf("failed to evaluate URL in config: %v", err)
-		}
-		resultJSON = openResult.ToObject(runtime).Export()
-		return nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	resultBytes, err := json.Marshal(resultJSON)
-	if err != nil {
-		return nil, fmt.Errorf("failed to process browser configuration: %v", err)
-	}
-
-	var browserResult browser.BrowserResult
-	if err := json.Unmarshal(resultBytes, &browserResult); err != nil {
-		return nil, fmt.Errorf("failed to parse browser configuration: %v", err)
+	// Execute and extract browser result under a single VM lock acquisition.
+	browserResult, evalErr := evaluateInVM(vm, resolvedURL, originalURL, openerBuilder, rulesVer, jsonHandlers)
+	if evalErr != nil {
+		return nil, evalErr
 	}
 
 	slog.Debug("Final browser options",
@@ -152,6 +178,30 @@ func evaluateURL(vm *config.VM, url string, opener *OpenerInfo) (*browser.Browse
 		resultErr = fmt.Errorf("%s", browserResult.Error)
 	}
 	return &browserResult.Browser, resultErr
+}
+
+func evaluateInVM(
+	vm *config.VM,
+	resolvedURL string,
+	originalURL string,
+	openerBuilder func(*goja.Runtime) goja.Value,
+	rulesVer uint64,
+	jsonHandlers []map[string]interface{},
+) (browser.BrowserResult, error) {
+	var out browser.BrowserResult
+	var resErr error
+	err := vm.Run(func(runtime *goja.Runtime) error {
+		resVal, err := vm.CallOpenURLLocked(runtime, resolvedURL, originalURL, openerBuilder, rulesVer, jsonHandlers)
+		if err != nil {
+			return fmt.Errorf("failed to evaluate URL in config: %v", err)
+		}
+		out, resErr = extractBrowserResult(runtime, resVal)
+		return resErr
+	})
+	if err != nil {
+		return out, err
+	}
+	return out, nil
 }
 
 func defaultBrowserConfig(urlStr string, openInBackground bool) *browser.BrowserConfig {
