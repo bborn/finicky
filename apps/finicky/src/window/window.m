@@ -75,6 +75,25 @@ static WindowController* windowController = nil;
                                            object:window];
 
     window.contentView = webView;
+    [apiUserScript release];
+    [config release];
+}
+
+- (void)teardownWindow {
+    if (webView) {
+        [webView stopLoading];
+        webView.navigationDelegate = nil;
+        if (window) {
+            [window setContentView:nil];
+        }
+        [webView release];
+        webView = nil;
+    }
+    if (window) {
+        [window orderOut:nil];
+        [window release];
+        window = nil;
+    }
 }
 
 - (void)showWindow {
@@ -117,9 +136,30 @@ static WindowController* windowController = nil;
 - (void)windowWillClose:(NSNotification *)notification {
     extern void WindowDidClose(void);
     WindowDidClose();
+
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    if (windowController == self) {
+        windowController = nil;
+    }
+    // Defer WebView/window teardown to next main-queue turn so AppKit finishes closing cleanly.
+    WindowController *dying = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [dying teardownWindow];
+        [dying release];
+    });
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [self teardownWindow];
+    [super dealloc];
 }
 
 - (void)setupMenu {
+    static BOOL menuSetupDone = NO;
+    if (menuSetupDone) return;
+    menuSetupDone = YES;
+
     NSMenu *mainMenu = [[NSMenu alloc] init];
     [NSApp setMainMenu:mainMenu];
 
@@ -140,7 +180,7 @@ static WindowController* windowController = nil;
     NSMenuItem *closeMenuItem = [[NSMenuItem alloc] initWithTitle:@"Close Window"
                                                          action:@selector(performClose:)
                                                   keyEquivalent:@"w"];
-    [closeMenuItem setTarget:window];
+    [closeMenuItem setTarget:nil];
     [fileMenu addItem:closeMenuItem];
 
     NSMenuItem *editMenuItem = [[NSMenuItem alloc] init];
@@ -160,14 +200,28 @@ static WindowController* windowController = nil;
 @end
 
 void ShowWindow(void) {
-    if (!windowController) {
-        windowController = [[WindowController alloc] init];
+    void (^showBlock)(void) = ^{
+        if (!windowController) {
+            windowController = [[WindowController alloc] init];
+        }
+        [windowController showWindow];
+    };
+    if ([NSThread isMainThread]) {
+        showBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), showBlock);
     }
-    [windowController showWindow];
 }
 
 void CloseWindow(void) {
-    if (windowController) {
-        [windowController closeWindow];
+    void (^closeBlock)(void) = ^{
+        if (windowController) {
+            [windowController closeWindow];
+        }
+    };
+    if ([NSThread isMainThread]) {
+        closeBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), closeBlock);
     }
 }

@@ -2,14 +2,22 @@
 #include "util/info.h"
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
+#include <stdatomic.h>
 #import <stdlib.h>
 #import <unistd.h>
 
 #import "window/window.h"  // For ShowWindow()
 
+static atomic_bool gNeedsWindowTitle = false;
+
+void SetNeedsWindowTitle(bool needsWindowTitle) {
+    atomic_store(&gNeedsWindowTitle, needsWindowTitle);
+}
+
 // Extend BrowseAppDelegate to hold a status item and declare menu action
 @interface BrowseAppDelegate ()
 @property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, strong) id<NSObject> appNapActivity;
 - (void)showWindowAction:(id)sender;
 @end
 
@@ -29,6 +37,13 @@
 // Use bool for openWindow and related logic
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     [self terminateOtherInstances];
+
+    if (self.keepRunning && !self.appNapActivity) {
+        // Prevent macOS App Nap timer/dispatch throttling while idle, while still allowing system idle sleep.
+        self.appNapActivity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                              reason:@"Fast URL routing"];
+    }
 
     bool openWindow = self.forceOpenWindow;
 
@@ -292,22 +307,26 @@
         bundleId = [appBundleID UTF8String];
         path = [appPath UTF8String];
 
-        // Try to get the focused window title via Accessibility API
-        AXUIElementRef appElement = AXUIElementCreateApplication(pid);
-        if (appElement) {
-            AXUIElementRef focusedWindow = NULL;
-            AXError err = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute, (CFTypeRef *)&focusedWindow);
-            if (err == kAXErrorSuccess && focusedWindow) {
-                CFTypeRef titleValue = NULL;
-                AXError titleErr = AXUIElementCopyAttributeValue(focusedWindow, kAXTitleAttribute, &titleValue);
-                if (titleErr == kAXErrorSuccess && titleValue && CFGetTypeID(titleValue) == CFStringGetTypeID()) {
-                    // strdup to keep a copy alive after CFRelease (no ARC in this project)
-                    windowTitle = strdup([(NSString *)titleValue UTF8String]);
+        // Only query the focused window title via Accessibility API when the active config
+        // references windowTitle; otherwise skip the cross-process Mach IPC (~15-45ms cold).
+        if (atomic_load(&gNeedsWindowTitle)) {
+            AXUIElementRef appElement = AXUIElementCreateApplication(pid);
+            if (appElement) {
+                AXUIElementSetMessagingTimeout(appElement, 0.05f);
+                AXUIElementRef focusedWindow = NULL;
+                AXError err = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute, (CFTypeRef *)&focusedWindow);
+                if (err == kAXErrorSuccess && focusedWindow) {
+                    CFTypeRef titleValue = NULL;
+                    AXError titleErr = AXUIElementCopyAttributeValue(focusedWindow, kAXTitleAttribute, &titleValue);
+                    if (titleErr == kAXErrorSuccess && titleValue && CFGetTypeID(titleValue) == CFStringGetTypeID()) {
+                        // strdup to keep a copy alive after CFRelease (no ARC in this project)
+                        windowTitle = strdup([(NSString *)titleValue UTF8String]);
+                    }
+                    if (titleValue) CFRelease(titleValue);
+                    CFRelease(focusedWindow);
                 }
-                if (titleValue) CFRelease(titleValue);
-                CFRelease(focusedWindow);
+                CFRelease(appElement);
             }
-            CFRelease(appElement);
         }
     } else {
         NSLog(@"No running application found with PID: %d", pid);

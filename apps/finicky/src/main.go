@@ -9,6 +9,7 @@ package main
 import "C"
 
 import (
+	"bytes"
 	_ "embed"
 	"encoding/base64"
 	"finicky/browser"
@@ -60,7 +61,7 @@ type configPayload struct {
 	Options     config.ConfigOptions `json:"options"`
 }
 
-var urlListener chan URLInfo = make(chan URLInfo)
+var urlListener chan URLInfo = make(chan URLInfo, 64)
 var windowClosed chan struct{} = make(chan struct{})
 var vm *config.VM
 
@@ -89,10 +90,11 @@ func getVM() *config.VM {
 	return vm
 }
 
-func setVM(v *config.VM) {
+func setVM(v *config.VM, needsWindowTitle bool) {
 	stateMu.Lock()
 	vm = v
 	stateMu.Unlock()
+	C.SetNeedsWindowTitle(C.bool(v != nil && needsWindowTitle))
 }
 
 func getUpdateInfo() UpdateInfo {
@@ -160,6 +162,12 @@ func setShouldKeepRunning(v bool) {
 	stateMu.Unlock()
 }
 
+func setLastError(err error) {
+	stateMu.Lock()
+	lastError = err
+	stateMu.Unlock()
+}
+
 func main() {
 	startTime := time.Now()
 	logger.Setup()
@@ -219,11 +227,11 @@ func main() {
 		handleFatalError(fmt.Sprintf("Failed to setup config file watcher: %v", err))
 	}
 
-	initialVM, err := setupVM(cfw, namespace)
+	initialVM, initialNeedsWindowTitle, err := setupVM(cfw, namespace)
 	if err != nil {
 		handleFatalError(err.Error())
 	}
-	setVM(initialVM)
+	setVM(initialVM, initialNeedsWindowTitle)
 
 	slog.Debug("VM setup complete", "duration", fmt.Sprintf("%.2fms", float64(time.Since(startTime).Microseconds())/1000))
 
@@ -273,7 +281,7 @@ func main() {
 		resolver.SetCachedRules(rf)
 		if v := getVM(); v == nil || !v.IsJSConfig() {
 			if rf.DefaultBrowser == "" && len(rf.Rules) == 0 && rf.Options == nil {
-				setVM(nil)
+				setVM(nil, false)
 				setShouldKeepRunning(true)
 				return
 			}
@@ -287,7 +295,7 @@ func main() {
 				slog.Error("Failed to rebuild VM from rules", "error", err)
 				return
 			}
-			setVM(newVM)
+			setVM(newVM, false)
 			if newVM != nil {
 				rulesPath, _ := rules.GetPath()
 				publishConfig(newVM, rulesPath)
@@ -329,7 +337,7 @@ func main() {
 				if err != nil {
 					handleRuntimeError(err)
 				} else {
-					lastError = nil
+					setLastError(nil)
 				}
 				if launchErr := browser.LaunchBrowser(*config, dryRun, urlInfo.OpenInBackground); launchErr != nil {
 					slog.Error("Failed to start browser", "error", launchErr)
@@ -344,28 +352,32 @@ func main() {
 				}
 
 			case <-configChange:
-				startTime := time.Now()
-				slog.Debug("Config has changed")
-				vmBuildMu.Lock()
-				newVM, setupErr := setupVM(cfw, namespace)
-				if setupErr != nil {
-					// Keep the last good VM running rather than publishing
-					// the failed reload's nil result, so URL handling still
-					// uses the previous config while the error is surfaced.
-					handleRuntimeError(setupErr)
-				} else {
-					setVM(newVM)
-					lastError = nil
-					C.SetStatusItemError(false)
-					keepRunning := true
-					if newVM != nil {
-						keepRunning = newVM.GetAllConfigOptions().KeepRunning
+				// Rebuild VM asynchronously so active URL routing keeps using the
+				// current VM without stalling during reload.
+				go func() {
+					startTime := time.Now()
+					slog.Debug("Config has changed")
+					vmBuildMu.Lock()
+					newVM, needsWindowTitle, setupErr := setupVM(cfw, namespace)
+					if setupErr != nil {
+						// Keep the last good VM running rather than publishing
+						// the failed reload's nil result, so URL handling still
+						// uses the previous config while the error is surfaced.
+						handleRuntimeError(setupErr)
+					} else {
+						setVM(newVM, needsWindowTitle)
+						setLastError(nil)
+						C.SetStatusItemError(false)
+						keepRunning := true
+						if newVM != nil {
+							keepRunning = newVM.GetAllConfigOptions().KeepRunning
+						}
+						setShouldKeepRunning(keepRunning)
+						go checkForUpdates()
 					}
-					setShouldKeepRunning(keepRunning)
-					go checkForUpdates()
-				}
-				vmBuildMu.Unlock()
-				slog.Debug("VM refresh complete", "duration", fmt.Sprintf("%.2fms", float64(time.Since(startTime).Microseconds())/1000))
+					vmBuildMu.Unlock()
+					slog.Debug("VM refresh complete", "duration", fmt.Sprintf("%.2fms", float64(time.Since(startTime).Microseconds())/1000))
+				}()
 
 			case shouldShowWindow := <-queueWindowOpen:
 				if !showingWindow && shouldShowWindow {
@@ -379,6 +391,7 @@ func main() {
 				updateChan = time.After(oneDay)
 
 			case <-windowClosed:
+				showingWindow = false
 				if !getShouldKeepRunning() {
 					slog.Info("Exiting due to window closed")
 					tearDown()
@@ -402,7 +415,7 @@ func main() {
 
 func handleRuntimeError(err error) {
 	slog.Error("Failed evaluating url", "error", err)
-	lastError = err
+	setLastError(err)
 	C.SetStatusItemError(true)
 }
 
@@ -443,7 +456,7 @@ func HandleURL(url *C.char, name *C.char, bundleId *C.char, path *C.char, window
 
 func handleFatalError(errorMessage string) {
 	slog.Error("Fatal error", "msg", errorMessage)
-	lastError = fmt.Errorf("%s", errorMessage)
+	setLastError(fmt.Errorf("%s", errorMessage))
 	C.SetStatusItemError(true)
 }
 
@@ -517,7 +530,7 @@ func tearDown() {
 	os.Exit(0)
 }
 
-func setupVM(cfw *config.ConfigFileWatcher, namespace string) (*config.VM, error) {
+func setupVM(cfw *config.ConfigFileWatcher, namespace string) (*config.VM, bool, error) {
 	logRequests := true
 	var err error
 
@@ -533,7 +546,7 @@ func setupVM(cfw *config.ConfigFileWatcher, namespace string) (*config.VM, error
 		var err2 error
 		currentBundlePath, configPath, err2 = cfw.BundleConfig()
 		if err2 != nil {
-			return nil, fmt.Errorf("failed to read config: %v", err2)
+			return nil, false, fmt.Errorf("failed to read config: %v", err2)
 		}
 	}
 
@@ -546,11 +559,17 @@ func setupVM(cfw *config.ConfigFileWatcher, namespace string) (*config.VM, error
 	}
 
 	var newVM *config.VM
+	needsWindowTitle := false
 
 	if currentBundlePath != "" {
 		newVM, err = config.New(finickyConfigAPIJS, namespace, currentBundlePath)
 		if err != nil {
-			return nil, fmt.Errorf("failed to setup VM: %v", err)
+			return nil, false, fmt.Errorf("failed to setup VM: %v", err)
+		}
+		if bundleBytes, readErr := os.ReadFile(currentBundlePath); readErr == nil {
+			needsWindowTitle = bytes.Contains(bundleBytes, []byte("windowTitle"))
+		} else {
+			needsWindowTitle = true
 		}
 	} else {
 		rf, rulesErr := rules.Load()
@@ -561,11 +580,11 @@ func setupVM(cfw *config.ConfigFileWatcher, namespace string) (*config.VM, error
 			if rf.DefaultBrowser != "" || len(rf.Rules) > 0 {
 				script, scriptErr := rules.ToJSConfigScript(rf, namespace)
 				if scriptErr != nil {
-					return nil, fmt.Errorf("failed to generate config from rules: %v", scriptErr)
+					return nil, false, fmt.Errorf("failed to generate config from rules: %v", scriptErr)
 				}
 				newVM, err = config.NewFromScript(finickyConfigAPIJS, namespace, script)
 				if err != nil {
-					return nil, fmt.Errorf("failed to setup VM from rules: %v", err)
+					return nil, false, fmt.Errorf("failed to setup VM from rules: %v", err)
 				}
 				configPath, _ = rules.GetPath()
 			}
@@ -573,13 +592,13 @@ func setupVM(cfw *config.ConfigFileWatcher, namespace string) (*config.VM, error
 	}
 
 	if newVM == nil {
-		return nil, nil
+		return nil, false, nil
 	}
 
 	logRequests = newVM.GetAllConfigOptions().LogRequests
 	publishConfig(newVM, configPath)
 
-	return newVM, nil
+	return newVM, needsWindowTitle, nil
 }
 
 // publishConfig records the config state of a freshly built VM and broadcasts
